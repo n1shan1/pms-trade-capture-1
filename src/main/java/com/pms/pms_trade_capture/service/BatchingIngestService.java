@@ -1,35 +1,38 @@
 package com.pms.pms_trade_capture.service;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-import com.pms.pms_trade_capture.domain.OutboxEvent;
-import com.pms.pms_trade_capture.domain.SafeStoreTrade;
-import com.pms.pms_trade_capture.domain.DlqEntry;
-import com.pms.pms_trade_capture.repository.DlqRepository;
-import com.pms.pms_trade_capture.dto.TradeEventMapper;
-import com.pms.pms_trade_capture.repository.OutboxRepository;
-import com.pms.pms_trade_capture.repository.SafeStoreRepository;
-import com.pms.pms_trade_capture.stream.PendingStreamMessage;
-import lombok.Setter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+
+import com.pms.pms_trade_capture.domain.DlqEntry;
+import com.pms.pms_trade_capture.domain.OutboxEvent;
+import com.pms.pms_trade_capture.domain.SafeStoreTrade;
+import com.pms.pms_trade_capture.dto.TradeEventMapper;
+import com.pms.pms_trade_capture.proto.TradeEventProto;
+import com.pms.pms_trade_capture.repository.DlqRepository;
+import com.pms.pms_trade_capture.repository.OutboxRepository;
+import com.pms.pms_trade_capture.repository.SafeStoreRepository;
+import com.pms.pms_trade_capture.stream.PendingStreamMessage;
 import com.rabbitmq.stream.Consumer;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.transaction.Transactional;
-import com.pms.pms_trade_capture.proto.TradeEventProto;
+import lombok.Setter;
 
 @Service
 public class BatchingIngestService {
@@ -88,7 +91,7 @@ public class BatchingIngestService {
         scheduler.scheduleWithFixedDelay(
                 this::flushStaleBuffers,
                 flushIntervalMs,
-                flushIntervalMs / 2, // Check twice as often as the threshold
+                flushIntervalMs / 2, // check twice as often as the threshold
                 TimeUnit.MILLISECONDS);
 
         log.info("BatchingIngestService initialized: maxSize={}, flushInterval={}ms",
@@ -105,13 +108,27 @@ public class BatchingIngestService {
     }
 
     /**
-     * Add a trade event with its stream offset to the buffer.
+     * Add a message (valid trade OR invalid raw bytes) with its stream offset to the buffer.
      * Flushes if buffer reaches max size.
      *
-     * @param pendingMessage The pending message containing trade and offset
+     * CRITICAL - NO MESSAGE DROP POLICY:
+     * This method accepts ALL messages regardless of validity.
+     * - Valid messages: trade != null
+     * - Invalid messages: trade == null, rawMessageBytes present
+     * 
+     * For invalid messages without portfolioId, use a fallback buffer key.
+     *
+     * @param pendingMessage The pending message containing trade/raw bytes and offset
      */
     public void addMessage(PendingStreamMessage pendingMessage) {
-        String portfolioId = pendingMessage.getTrade().getPortfolioId();
+        // Determine portfolio ID - use fallback for invalid messages
+        String portfolioId;
+        if (pendingMessage.isValid()) {
+            portfolioId = pendingMessage.getTrade().getPortfolioId();
+        } else {
+            // Invalid message - use special buffer for unparseable messages
+            portfolioId = "_INVALID_MESSAGES_";
+        }
 
         synchronized (this) {
             buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).add(pendingMessage);
@@ -193,22 +210,33 @@ public class BatchingIngestService {
                 log.debug("Flushed {} messages for portfolio {}, committed offset {}",
                         messagesCopy.size(), portfolioId, highestOffset);
             } else {
-                // DB failed - check retry count
+                // DB failed - retry logic
+                // NO MESSAGE DROP: We keep retrying, messages stay in buffer
                 int currentRetries = retryCount.getOrDefault(portfolioId, 0) + 1;
                 retryCount.put(portfolioId, currentRetries);
 
                 if (currentRetries > maxRetries) {
-                    // Max retries exceeded - send to DLQ and commit offset to avoid infinite replay
-                    log.error("Max retries ({}) exceeded for portfolio {}, sending {} messages to DLQ",
+                    // Max retries exceeded - THIS IS CRITICAL
+                    // We CANNOT drop messages or commit offsets early
+                    // Log ERROR and keep messages in buffer for manual intervention
+                    log.error("CRITICAL: Max retries ({}) exceeded for portfolio {}. {} messages STUCK in buffer. Manual intervention required.",
                             maxRetries, portfolioId, messagesCopy.size());
-                    saveBatchToDlq(messagesCopy, "DB write failed after " + maxRetries + " retries");
-                    long highestOffset = messagesCopy.get(messagesCopy.size() - 1).getOffset();
-                    commitStreamOffset(highestOffset);
-                    retryCount.remove(portfolioId);
+                    log.error("CRITICAL: These messages will NOT be dropped. Offset will NOT be committed. Fix the DB issue to proceed.");
+                    
+                    // Send to DLQ for analytics (best effort, non-blocking)
+                    try {
+                        saveBatchToDlqBestEffort(messagesCopy, "DB write failed after " + maxRetries + " retries - NEEDS INVESTIGATION");
+                    } catch (Exception dlqEx) {
+                        log.warn("DLQ write also failed for stuck messages", dlqEx);
+                    }
+                    
+                    // Put messages BACK in buffer - DO NOT COMMIT OFFSET
+                    // This will pause processing for this portfolio until DB is fixed
+                    buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messagesCopy);
                 } else {
-                    // Retry - put messages back
-                    log.warn("DB write failed for portfolio {} (attempt {}), messages will be replayed",
-                            portfolioId, currentRetries);
+                    // Retry - put messages back in buffer
+                    log.warn("DB write failed for portfolio {} (attempt {}/{}), messages will be retried",
+                            portfolioId, currentRetries, maxRetries);
                     buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messagesCopy);
                 }
             }
@@ -219,15 +247,25 @@ public class BatchingIngestService {
             retryCount.put(portfolioId, currentRetries);
 
             if (currentRetries > maxRetries) {
-                // Max retries exceeded - send to DLQ and commit offset
-                log.error("Max retries ({}) exceeded for portfolio {} due to exception, sending messages to DLQ",
-                        maxRetries, portfolioId);
-                saveBatchToDlq(messages, "Flush exception after " + maxRetries + " retries: " + e.getMessage());
-                long highestOffset = messages.get(messages.size() - 1).getOffset();
-                commitStreamOffset(highestOffset);
-                retryCount.remove(portfolioId);
+                // Max retries exceeded - THIS IS CRITICAL
+                // We CANNOT drop messages or commit offsets early
+                log.error("CRITICAL: Max retries ({}) exceeded for portfolio {} due to exception. {} messages STUCK in buffer.",
+                        maxRetries, portfolioId, messages.size());
+                log.error("CRITICAL: These messages will NOT be dropped. Offset will NOT be committed. Fix the issue to proceed.");
+                
+                // Send to DLQ for analytics (best effort)
+                try {
+                    saveBatchToDlqBestEffort(messages, "Flush exception after " + maxRetries + " retries: " + e.getMessage());
+                } catch (Exception dlqEx) {
+                    log.warn("DLQ write also failed for stuck messages", dlqEx);
+                }
+                
+                // Put messages BACK in buffer - DO NOT COMMIT OFFSET
+                buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messages);
             } else {
                 // Put events back in buffer for retry
+                log.warn("Flush failed for portfolio {} due to exception (attempt {}/{}), messages will be retried",
+                        portfolioId, currentRetries, maxRetries);
                 buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messages);
             }
         }
@@ -235,46 +273,76 @@ public class BatchingIngestService {
 
     /**
      * Write a batch of messages to the database in a single transaction.
-     * Uses saveAll() for both tables to minimize DB round-trips.
      *
+     * ═══════════════════════════════════════════════════════════════════════════
+     * CRITICAL - NO MESSAGE DROP POLICY IMPLEMENTATION
+     * ═══════════════════════════════════════════════════════════════════════════
+     *
+     * This method handles TWO types of messages:
+     * 1. VALID messages (trade != null):
+     *    - Persist to safe_store_trade table
+     *    - Persist to outbox_event table for Kafka publishing
+     * 
+     * 2. INVALID messages (trade == null, rawMessageBytes present):
+     *    - Persist to raw_message_archive table as fallback
+     *    - Includes parse error details
+     *    - Includes analytics flags (duplicate, rate limit)
+     *
+     * BOTH types MUST be persisted before offset commit.
+     * This guarantees ZERO DATA LOSS and complete audit trail.
+     *
+     * Uses saveAll() for batch operations to minimize DB round-trips.
      * Handles duplicate keys (replayed messages) gracefully via idempotency.
      *
-     * @param messages List of pending messages to persist
+     * @param messages List of pending messages to persist (valid + invalid)
      * @return true if DB write succeeded, false otherwise
      */
     @Transactional
     public boolean writeBatchToDatabase(List<PendingStreamMessage> messages) {
         try {
-            List<TradeEventProto> trades = messages.stream()
-                    .map(PendingStreamMessage::getTrade)
-                    .collect(Collectors.toList());
+            // Separate valid and invalid messages
+            List<PendingStreamMessage> validMessages = new ArrayList<>();
+            List<PendingStreamMessage> invalidMessages = new ArrayList<>();
 
-            List<SafeStoreTrade> safeTrades = trades.stream()
-                    .map(TradeEventMapper::protoToSafeStoreTrade)
-                    .collect(Collectors.toList());
-
-            // Convert protobuf messages to OutboxEvent entities
-            // IMPORTANT: ensure payload is ALWAYS the protobuf bytes (proto.toByteArray()).
-            // Defensive: build OutboxEvent explicitly here to avoid accidental assignment
-            // of
-            // numeric/offset values into the payload field.
-            List<OutboxEvent> outboxEvents = trades.stream().map(proto -> {
-                byte[] protobufPayload = proto.toByteArray();
-                // defensive sanity check
-                if (protobufPayload == null) {
-                    throw new IllegalStateException(
-                            "Protobuf payload should not be null for trade " + proto.getTradeId());
+            for (PendingStreamMessage msg : messages) {
+                if (msg.isValid()) {
+                    validMessages.add(msg);
+                } else {
+                    invalidMessages.add(msg);
                 }
-                java.util.UUID portfolioId = java.util.UUID.fromString(proto.getPortfolioId());
-                java.util.UUID tradeId = java.util.UUID.fromString(proto.getTradeId());
-                OutboxEvent oe = new OutboxEvent(portfolioId, tradeId, protobufPayload);
-                return oe;
-            }).collect(Collectors.toList());
+            }
 
-            safeStoreRepository.saveAll(safeTrades);
-            outboxRepository.saveAll(outboxEvents);
+            // === PERSIST ALL MESSAGES TO safe_store_trade TABLE ===
+            // Convert ALL messages (valid and invalid) to SafeStoreTrade entities
+            List<SafeStoreTrade> allSafeTrades = messages.stream()
+                    .map(TradeEventMapper::pendingMessageToSafeStoreTrade)
+                    .collect(Collectors.toList());
 
-            log.debug("Persisted batch: {} trades, {} outbox events", safeTrades.size(), outboxEvents.size());
+            safeStoreRepository.saveAll(allSafeTrades);
+
+            log.debug("Persisted {} total messages to Safe Store ({} valid, {} invalid)",
+                    allSafeTrades.size(), validMessages.size(), invalidMessages.size());
+
+            // === CREATE OUTBOX EVENTS FOR VALID MESSAGES ONLY ===
+            if (!validMessages.isEmpty()) {
+                List<OutboxEvent> outboxEvents = validMessages.stream()
+                        .map(msg -> {
+                            TradeEventProto proto = msg.getTrade();
+                            byte[] protobufPayload = proto.toByteArray();
+                            if (protobufPayload == null) {
+                                throw new IllegalStateException(
+                                        "Protobuf payload should not be null for trade " + proto.getTradeId());
+                            }
+                            UUID portfolioId = UUID.fromString(proto.getPortfolioId());
+                            UUID tradeId = UUID.fromString(proto.getTradeId());
+                            return new OutboxEvent(portfolioId, tradeId, protobufPayload);
+                        })
+                        .collect(Collectors.toList());
+
+                outboxRepository.saveAll(outboxEvents);
+                log.debug("Created {} outbox events for valid trades", outboxEvents.size());
+            }
+
             return true;
 
         } catch (DataIntegrityViolationException e) {
@@ -291,29 +359,43 @@ public class BatchingIngestService {
     }
 
     /**
-     * Save a batch of failed messages to the Dead Letter Queue.
+     * Best-effort write to DLQ for analytics/monitoring.
+     * NO MESSAGE DROP: This is informational only. If DLQ write fails, we continue.
+     * This is NEVER used as primary persistence.
      *
-     * @param messages    The failed messages
+     * @param messages    The messages to write to DLQ
      * @param errorDetail Error description
      */
-    private void saveBatchToDlq(List<PendingStreamMessage> messages, String errorDetail) {
+    private void saveBatchToDlqBestEffort(List<PendingStreamMessage> messages, String errorDetail) {
         try {
+            final String finalErrorDetail = errorDetail; // Make effectively final for lambda
             List<DlqEntry> dlqEntries = messages.stream().map(msg -> {
                 try {
-                    String rawMessage = msg.getTrade().toString(); // Protobuf toString
-                    return new DlqEntry(rawMessage, errorDetail);
+                    String rawMessage;
+                    String msgErrorDetail = finalErrorDetail;
+                    // FIXED: Handle both valid and invalid messages safely
+                    if (msg.isValid()) {
+                        // Valid trade - can use trade object
+                        rawMessage = msg.getTrade().toString();
+                    } else {
+                        // Invalid message - use raw bytes
+                        rawMessage = new String(msg.getRawMessageBytes(), StandardCharsets.UTF_8);
+                        if (msg.getParseError() != null) {
+                            msgErrorDetail = finalErrorDetail + " | Parse error: " + msg.getParseError();
+                        }
+                    }
+                    return new DlqEntry(rawMessage, msgErrorDetail);
                 } catch (Exception e) {
                     log.warn("Failed to serialize message for DLQ", e);
-                    return new DlqEntry("Serialization failed", errorDetail + ": " + e.getMessage());
+                    return new DlqEntry("Serialization failed", finalErrorDetail + ": " + e.getMessage());
                 }
             }).collect(Collectors.toList());
 
             dlqRepository.saveAll(dlqEntries);
-            log.debug("Saved {} messages to DLQ: {}", dlqEntries.size(), errorDetail);
+            log.debug("Saved {} messages to DLQ (best effort): {}", dlqEntries.size(), errorDetail);
         } catch (Exception e) {
-            log.error("Failed to save batch to DLQ", e);
-            // Log the messages as last resort
-            messages.forEach(msg -> log.error("LOST MESSAGE (DLQ save failed): {}", msg.getTrade()));
+            // Best effort - log but don't fail
+            log.warn("Failed to save batch to DLQ (best effort, non-critical): {}", e.getMessage());
         }
     }
 

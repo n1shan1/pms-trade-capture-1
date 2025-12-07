@@ -1,9 +1,15 @@
 server:
-  port: 8082
+  port: ${SERVER_PORT:8082}
 
 spring:
   application:
     name: pms-trade-capture
+  
+  rabbitmq:
+    host: ${RABBIT_HOST:localhost}
+    port: 5672  # Standard AMQP port (not stream port)
+    username: ${RABBIT_USER:guest}
+    password: ${RABBIT_PASS:guest}
 
   datasource:
     url: jdbc:postgresql://${DB_HOST:localhost}:${DB_PORT:5432}/${DB_NAME:pmsdb}
@@ -55,7 +61,7 @@ management:
 app:
   rabbit:
     stream:
-      name: ${RABBIT_STREAM_NAME:trade-events-stream}
+      name: ${RABBIT_STREAM_NAME:trade-stream}
       host: ${RABBIT_HOST:localhost}
       port: ${RABBIT_STREAM_PORT:5552}
       consumer-name: ${RABBIT_CONSUMER_NAME:trade-capture}
@@ -72,3 +78,10 @@ app:
   outbox:
     poll-interval-ms: ${OUTBOX_POLL_INTERVAL_MS:500}
     batch-size: ${OUTBOX_BATCH_SIZE:100}
+
+  ddos-protection:
+    rate-limit:
+      window-ms: ${DDOS_RATE_LIMIT_WINDOW_MS:1000}
+      max-messages-per-window: ${DDOS_MAX_MESSAGES_PER_WINDOW:1000}
+    duplicate-cache:
+      expiry-ms: ${DDOS_DUPLICATE_CACHE_EXPIRY_MS:300000}
