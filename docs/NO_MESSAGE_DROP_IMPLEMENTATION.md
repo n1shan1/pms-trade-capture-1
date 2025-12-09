@@ -145,7 +145,7 @@ try {
 // 4. OPTIONAL: Send to DLQ (best effort, failures tolerated)
 if (dlqErrorDetail != null) {
     try {
-        saveToDlqBestEffort(messageBody, dlqErrorDetail);
+        saveToDLQ(messageBody, dlqErrorDetail);
     } catch (Exception e) {
         log.warn("DLQ write failed - Safe Store ingestion continues normally");
         // ✅ Continue - DLQ failure does NOT affect pipeline
@@ -162,7 +162,7 @@ if (dlqErrorDetail != null) {
 - **Behavior**: Returns false when limit exceeded but does NOT block messages
 - **Usage**: Result is stored in analytics flag only
 
-##### `saveToDlq()` → `saveToDlqBestEffort()`
+##### `saveToDlq()` → `saveToDLQ()`
 - **Renamed** to reflect best-effort nature
 - **Purpose**: Analytics and debugging sink only
 - **Failures**: Logged but do NOT affect Safe Store ingestion

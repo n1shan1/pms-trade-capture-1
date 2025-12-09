@@ -68,7 +68,7 @@ All components of the NO MESSAGE DROP policy have been successfully implemented 
 #### Fix #4: Handle Invalid Messages in DLQ Writer ✅
 **Before**: `msg.getTrade().toString()` → NPE for invalid messages
 **After**: Checks `msg.isValid()` and uses raw bytes for invalid messages
-**Method Renamed**: `saveBatchToDlq()` → `saveBatchToDlqBestEffort()`
+**Method Renamed**: `saveBatchToDlq()` → `saveBatchToDlq()`
 
 ## Compilation Status ✅
 

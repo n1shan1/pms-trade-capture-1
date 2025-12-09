@@ -52,7 +52,7 @@ services:
       KAFKA_LISTENERS: PLAINTEXT://0.0.0.0:9092,PLAINTEXT_INTERNAL://0.0.0.0:19092,CONTROLLER://0.0.0.0:9093
       KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: "PLAINTEXT:PLAINTEXT,PLAINTEXT_INTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT"
       KAFKA_CONTROLLER_LISTENER_NAMES: "CONTROLLER"
-      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://localhost:9092,PLAINTEXT_INTERNAL://kafka:19092
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092,PLAINTEXT_INTERNAL://kafka:19092
       KAFKA_INTER_BROKER_LISTENER_NAME: PLAINTEXT_INTERNAL
       KAFKA_CONTROLLER_QUORUM_VOTERS: "1@kafka:9093"
       KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
@@ -93,15 +93,18 @@ services:
       timeout: 5s
       retries: 5
       start_period: 30s
-  pms-simulation:
-    build: ../pms-simulation/
-    container_name: simulation-app
-    depends_on:
-      - rabbitmq
-    environment:
-      RABBITMQ_HOST: rabbitmq
-    ports:
-      - "8090:8090"
+
+  # pms-simulation:
+  #   build: ../pms-simulation/
+  #   container_name: simulation-app
+  #   depends_on:
+  #     - rabbitmq
+  #     - schema-registry
+  #   environment:
+  #     RABBITMQ_HOST: rabbitmq
+  #     SCHEMA_REGISTRY_URL: http://schema-registry:8081
+  #   ports:
+  #     - "8090:8090"
 
   # pms-simulator-temp:
   #   image: niishantdev/pms-simulator-temp:latest
@@ -126,15 +129,18 @@ services:
   #     start_period: 60s
 
 
-  # simulation:
-  #   build: .
-  #   container_name: simulation-app
-  #   depends_on:
-  #     - rabbitmq
-  #   environment:
-  #     RABBITMQ_HOST: rabbitmq
-  #   ports:
-  #     - "8090:8090"
+  pms-simulation:
+    build: ../pms-simulation
+    container_name: pms-simulation
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    environment:
+      RABBITMQ_HOST: rabbitmq
+      RABBITMQ_STREAM_PORT: 5552
+      RABBITMQ_STREAM_NAME: trade-stream
+    ports:
+      - "8090:8090"
 
   trade-capture:
     # image: niishantdev/pms-trade-capture:latest
@@ -171,6 +177,8 @@ services:
         condition: service_healthy
       rabbitmq:
         condition: service_healthy
+      pms-simulation:
+        condition: service_started
       kafka:
         condition: service_healthy
       schema-registry:

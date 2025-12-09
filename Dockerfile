@@ -1,45 +1,45 @@
-# Multi-stage build for trade-capture application
+# ============================
+# Stage 1: Build with Maven
+# ============================
 FROM maven:3.9.6-eclipse-temurin-21 AS build
 
-# Set working directory
 WORKDIR /workspace
 
-# Copy pom.xml first for better layer caching
+# Copy pom.xml first for caching
 COPY pom.xml .
 
-# Download dependencies (this layer will be cached if pom.xml doesn't change)
+# Download dependencies without building
 RUN mvn dependency:go-offline -B
 
-# Copy source code
+# Copy source
 COPY src ./src
 
-# Build the application
+# Build application
 RUN mvn clean package -DskipTests -B
 
-# Runtime stage
-FROM eclipse-temurin:21-jre-alpine
 
-# Create non-root user for security
-RUN addgroup -S appgroup && adduser -S appuser -G appgroup
+# ============================
+# Stage 2: Runtime Image (Debian-based, NOT Alpine)
+# ============================
+FROM eclipse-temurin:21-jre
 
-# Set working directory
+# Create non-root user
+RUN useradd -ms /bin/bash appuser
+
 WORKDIR /opt/app
 
-# Copy the built JAR from build stage
+# Copy built jar
 COPY --from=build /workspace/target/pms-trade-capture-*.jar app.jar
 
-# Change ownership to non-root user
-RUN chown -R appuser:appgroup /opt/app
+# Permissions
+RUN chown -R appuser:appuser /opt/app
 
-# Switch to non-root user
 USER appuser
 
-# Expose the application port
 EXPOSE 8082
 
 # Health check
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:8082/actuator/health || exit 1
 
-# Run the application
 ENTRYPOINT ["sh", "-c", "java -XX:+UseContainerSupport -Xms256m -Xmx1g -jar /opt/app/app.jar"]

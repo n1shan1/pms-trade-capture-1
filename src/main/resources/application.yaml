@@ -7,7 +7,7 @@ spring:
   
   rabbitmq:
     host: ${RABBIT_HOST:localhost}
-    port: 5672  # Standard AMQP port (not stream port)
+    port: 5672
     username: ${RABBIT_USER:guest}
     password: ${RABBIT_PASS:guest}
 
@@ -17,7 +17,7 @@ spring:
     password: ${DB_PASS:pms}
   jpa:
     hibernate:
-      ddl-auto: update
+      ddl-auto: validate
 
     properties:
       hibernate:
@@ -42,11 +42,14 @@ spring:
       retries: 2147483647
       linger-ms: 10
       batch-size: 32768
-      compression-type: snappy
+      compression-type: gzip
 
     properties:
       schema.registry.url: ${SCHEMA_REGISTRY_URL:http://localhost:8081}
       auto.register.schemas: ${AUTO_REGISTER_SCHEMAS:true}
+
+  liquibase:
+    enabled: true
 
 management:
   endpoints:
