@@ -1,35 +1,38 @@
 package com.pms.pms_trade_capture.service;
 
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.List;
 import java.util.Map;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
 import java.util.stream.Collectors;
 
-import com.pms.pms_trade_capture.domain.OutboxEvent;
-import com.pms.pms_trade_capture.domain.SafeStoreTrade;
-import com.pms.pms_trade_capture.domain.DlqEntry;
-import com.pms.pms_trade_capture.repository.DlqRepository;
-import com.pms.pms_trade_capture.dto.TradeEventMapper;
-import com.pms.pms_trade_capture.repository.OutboxRepository;
-import com.pms.pms_trade_capture.repository.SafeStoreRepository;
-import com.pms.pms_trade_capture.stream.PendingStreamMessage;
-import lombok.Setter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.stereotype.Service;
+
+import com.pms.pms_trade_capture.domain.DlqEntry;
+import com.pms.pms_trade_capture.domain.OutboxEvent;
+import com.pms.pms_trade_capture.domain.SafeStoreTrade;
+import com.pms.pms_trade_capture.dto.TradeEventMapper;
+import com.pms.pms_trade_capture.proto.TradeEventProto;
+import com.pms.pms_trade_capture.repository.DlqRepository;
+import com.pms.pms_trade_capture.repository.OutboxRepository;
+import com.pms.pms_trade_capture.repository.SafeStoreRepository;
+import com.pms.pms_trade_capture.stream.PendingStreamMessage;
 import com.rabbitmq.stream.Consumer;
 
 import jakarta.annotation.PostConstruct;
 import jakarta.annotation.PreDestroy;
 import jakarta.transaction.Transactional;
-import com.pms.pms_trade_capture.proto.TradeEventProto;
+import lombok.Setter;
 
 @Service
 public class BatchingIngestService {
@@ -61,11 +64,6 @@ public class BatchingIngestService {
     // Scheduled executor for time-based flushing
     private ScheduledExecutorService scheduler;
 
-    /**
-     * -- SETTER --
-     * Set the RabbitMQ Stream consumer reference for offset commits.
-     * Must be called by the stream listener after consumer is created.
-     */
     @Setter
     private volatile Consumer streamConsumer;
 
@@ -91,7 +89,7 @@ public class BatchingIngestService {
         scheduler.scheduleWithFixedDelay(
                 this::flushStaleBuffers,
                 flushIntervalMs,
-                flushIntervalMs / 2, // Check twice as often as the threshold
+                flushIntervalMs / 2, // check twice as often as the threshold
                 TimeUnit.MILLISECONDS);
 
         log.info("BatchingIngestService initialized: maxSize={}, flushInterval={}ms",
@@ -107,31 +105,26 @@ public class BatchingIngestService {
         }
     }
 
-    /**
-     * Add a trade event with its stream offset to the buffer.
-     * Flushes if buffer reaches max size.
-     *
-     * @param pendingMessage The pending message containing trade and offset
-     */
+    // add message to the appropriate portfolio buffer
     public void addMessage(PendingStreamMessage pendingMessage) {
-        String portfolioId = pendingMessage.getTrade().getPortfolioId();
+        String portfolioId;
+        if (pendingMessage.isValid()) {
+            portfolioId = pendingMessage.getTrade().getPortfolioId();
+        } else {
+            portfolioId = "_INVALID_MESSAGES_";
+        }
 
         synchronized (this) {
             buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).add(pendingMessage);
             lastFlushTime.putIfAbsent(portfolioId, System.currentTimeMillis());
-
             List<PendingStreamMessage> buffer = buffers.get(portfolioId);
-
-            // Flush if buffer reaches max size
             if (buffer.size() >= maxSizePerPortfolio) {
                 flushBuffer(portfolioId);
             }
         }
     }
 
-    /**
-     * Flush buffers that have exceeded the time threshold
-     */
+
     private void flushStaleBuffers() {
         long now = System.currentTimeMillis();
         List<String> portfoliosToFlush = new ArrayList<>();
@@ -153,23 +146,12 @@ public class BatchingIngestService {
         }
     }
 
-    /**
-     * Flush all buffers (called on shutdown)
-     */
     private void flushAllBuffers() {
         synchronized (this) {
             new ArrayList<>(buffers.keySet()).forEach(this::flushBuffer);
         }
     }
 
-    /**
-     * Flush a specific portfolio's buffer to the database.
-     * This method must be called while holding the monitor lock.
-     *
-     * CRITICAL: Offset commit happens AFTER DB commit succeeds.
-     *
-     * @param portfolioId The portfolio ID to flush
-     */
     private void flushBuffer(String portfolioId) {
         List<PendingStreamMessage> messages = buffers.get(portfolioId);
         if (messages == null || messages.isEmpty()) {
@@ -177,102 +159,112 @@ public class BatchingIngestService {
         }
 
         try {
-            // Create copies to avoid holding lock during DB operation
             List<PendingStreamMessage> messagesCopy = new ArrayList<>(messages);
             messages.clear();
             lastFlushTime.put(portfolioId, System.currentTimeMillis());
 
-            // Perform DB write (this releases the lock during I/O)
             boolean dbSuccess = writeBatchToDatabase(messagesCopy);
 
             if (dbSuccess) {
-                // CRITICAL: Commit stream offset ONLY after DB success
                 long highestOffset = messagesCopy.get(messagesCopy.size() - 1).getOffset();
                 commitStreamOffset(highestOffset);
-
-                // Reset retry count on success
                 retryCount.remove(portfolioId);
 
                 log.debug("Flushed {} messages for portfolio {}, committed offset {}",
                         messagesCopy.size(), portfolioId, highestOffset);
             } else {
-                // DB failed - check retry count
                 int currentRetries = retryCount.getOrDefault(portfolioId, 0) + 1;
                 retryCount.put(portfolioId, currentRetries);
 
                 if (currentRetries > maxRetries) {
-                    // Max retries exceeded - send to DLQ and commit offset to avoid infinite replay
-                    log.error("Max retries ({}) exceeded for portfolio {}, sending {} messages to DLQ",
+                    log.error("CRITICAL: Max retries ({}) exceeded for portfolio {}. {} messages STUCK in buffer. Manual intervention required.",
                             maxRetries, portfolioId, messagesCopy.size());
-                    saveBatchToDlq(messagesCopy, "DB write failed after " + maxRetries + " retries");
-                    long highestOffset = messagesCopy.get(messagesCopy.size() - 1).getOffset();
-                    commitStreamOffset(highestOffset);
-                    retryCount.remove(portfolioId);
+                    log.error("CRITICAL: These messages will NOT be dropped. Offset will NOT be committed. Fix the DB issue to proceed.");
+                    try {
+                        saveBatchToDlq(messagesCopy, "DB write failed after " + maxRetries + " retries - NEEDS INVESTIGATION");
+                    } catch (Exception dlqEx) {
+                        log.warn("DLQ write also failed for stuck messages", dlqEx);
+                    }
+
+                    buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messagesCopy);
                 } else {
-                    // Retry - put messages back
-                    log.warn("DB write failed for portfolio {} (attempt {}), messages will be replayed",
-                            portfolioId, currentRetries);
+                    log.warn("DB write failed for portfolio {} (attempt {}/{}), messages will be retried",
+                            portfolioId, currentRetries, maxRetries);
                     buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messagesCopy);
                 }
             }
         } catch (Exception e) {
             log.error("Failed to flush buffer for portfolio {}", portfolioId, e);
-            // Check retry count for exceptions too
             int currentRetries = retryCount.getOrDefault(portfolioId, 0) + 1;
             retryCount.put(portfolioId, currentRetries);
 
             if (currentRetries > maxRetries) {
-                // Max retries exceeded - send to DLQ and commit offset
-                log.error("Max retries ({}) exceeded for portfolio {} due to exception, sending messages to DLQ",
-                        maxRetries, portfolioId);
-                saveBatchToDlq(messages, "Flush exception after " + maxRetries + " retries: " + e.getMessage());
-                long highestOffset = messages.get(messages.size() - 1).getOffset();
-                commitStreamOffset(highestOffset);
-                retryCount.remove(portfolioId);
+                log.error("CRITICAL: Max retries ({}) exceeded for portfolio {} due to exception. {} messages STUCK in buffer.",
+                        maxRetries, portfolioId, messages.size());
+                log.error("CRITICAL: These messages will NOT be dropped. Offset will NOT be committed. Fix the issue to proceed.");
+
+                try {
+                    saveBatchToDlq(messages, "Flush exception after " + maxRetries + " retries: " + e.getMessage());
+                } catch (Exception dlqEx) {
+                    log.warn("DLQ write also failed for stuck messages", dlqEx);
+                }
+                buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messages);
             } else {
-                // Put events back in buffer for retry
+                log.warn("Flush failed for portfolio {} due to exception (attempt {}/{}), messages will be retried",
+                        portfolioId, currentRetries, maxRetries);
                 buffers.computeIfAbsent(portfolioId, k -> new ArrayList<>()).addAll(0, messages);
             }
         }
     }
 
-    /**
-     * Write a batch of messages to the database in a single transaction.
-     * Uses saveAll() for both tables to minimize DB round-trips.
-     *
-     * Handles duplicate keys (replayed messages) gracefully via idempotency.
-     *
-     * @param messages List of pending messages to persist
-     * @return true if DB write succeeded, false otherwise
-     */
     @Transactional
     public boolean writeBatchToDatabase(List<PendingStreamMessage> messages) {
         try {
-            List<TradeEventProto> trades = messages.stream()
-                    .map(PendingStreamMessage::getTrade)
-                    .collect(Collectors.toList());
+            // Separate valid and invalid messages
+            List<PendingStreamMessage> validMessages = new ArrayList<>();
+            List<PendingStreamMessage> invalidMessages = new ArrayList<>();
 
-            List<SafeStoreTrade> safeTrades = trades.stream()
-                    .map(TradeEventMapper::protoToSafeStoreTrade)
-                    .collect(Collectors.toList());
-
-            // Convert protobuf messages to OutboxEvent entities
-            // IMPORTANT: ensure payload is ALWAYS the protobuf bytes (proto.toByteArray()).
-            // Defensive: build OutboxEvent explicitly here to avoid accidental assignment
-            // of
-            // numeric/offset values into the payload field.
-            List<OutboxEvent> outboxEvents = trades.stream().map(proto -> {
-                byte[] protobufPayload = proto.toByteArray();
-                // defensive sanity check
-                if (protobufPayload == null) {
-                    throw new IllegalStateException(
-                            "Protobuf payload should not be null for trade " + proto.getTradeId());
+            for (PendingStreamMessage msg : messages) {
+                if (msg.isValid()) {
+                    validMessages.add(msg);
+                } else {
+                    invalidMessages.add(msg);
                 }
-                java.util.UUID portfolioId = java.util.UUID.fromString(proto.getPortfolioId());
-                java.util.UUID tradeId = java.util.UUID.fromString(proto.getTradeId());
-                OutboxEvent oe = new OutboxEvent(portfolioId, tradeId, protobufPayload);
-                return oe;
-            }).collect(Collectors.toList());
+            }
+
+            List<SafeStoreTrade> allSafeTrades = messages.stream()
+                    .map(TradeEventMapper::pendingMessageToSafeStoreTrade)
+                    .collect(Collectors.toList());
+
+            safeStoreRepository.saveAll(allSafeTrades);
+
+            log.debug("Persisted {} total messages to Safe Store ({} valid, {} invalid)",
+                    allSafeTrades.size(), validMessages.size(), invalidMessages.size());
+
+            if (!validMessages.isEmpty()) {
+                List<OutboxEvent> outboxEvents = validMessages.stream()
+                        .map(msg -> {
+                            TradeEventProto proto = msg.getTrade();
+                            byte[] protobufPayload = proto.toByteArray();
+                            if (protobufPayload == null) {
+                                throw new IllegalStateException(
+                                        "Protobuf payload should not be null for trade " + proto.getTradeId());
+                            }
+                            UUID portfolioId = UUID.fromString(proto.getPortfolioId());
+                            UUID tradeId = UUID.fromString(proto.getTradeId());
+                            return new OutboxEvent(portfolioId, tradeId, protobufPayload);
+                        })
+                        .collect(Collectors.toList());
+
+                outboxRepository.saveAll(outboxEvents);
+                log.info("Created {} outbox events for Kafka publishing: {}",
+                        outboxEvents.size(),
+                        outboxEvents.stream()
+                                .map(e -> String.format("portfolio=%s, trade=%s", e.getPortfolioId(), e.getTradeId()))
+                                .limit(3)
+                                .collect(Collectors.joining("; ")) +
+                        (outboxEvents.size() > 3 ? "... (" + (outboxEvents.size() - 3) + " more)" : ""));
+            }
 
             List<SafeStoreTrade> savedTrades = safeStoreRepository.saveAll(safeTrades);
             List<OutboxEvent> savedOutboxEvents = outboxRepository.saveAll(outboxEvents);
@@ -294,36 +286,37 @@ public class BatchingIngestService {
             return true;
 
         } catch (DataIntegrityViolationException e) {
-            // Duplicate key - this is expected during replay after crash
-            // Message was already persisted before crash, safe to proceed
             log.debug("Duplicate trade_id detected (replay after crash), treating as idempotent: {}",
                     e.getMessage());
-            return true; // Return success so offset gets committed
+            return true;
 
         } catch (Exception e) {
             log.error("Failed to persist batch to database", e);
-            return false; // Return failure so offset does NOT get committed
+            return false;
         }
     }
 
-    /**
-     * Save a batch of failed messages to the Dead Letter Queue.
-     *
-     * @param messages    The failed messages
-     * @param errorDetail Error description
-     */
     private void saveBatchToDlq(List<PendingStreamMessage> messages, String errorDetail) {
         try {
+            final String finalErrorDetail = errorDetail; // Make effectively final for lambda
             List<DlqEntry> dlqEntries = messages.stream().map(msg -> {
                 try {
-                    String rawMessage = msg.getTrade().toString(); // Protobuf toString
-                    return new DlqEntry(rawMessage, errorDetail);
+                    byte[] rawMessage;
+                    String msgErrorDetail = finalErrorDetail;
+
+                    rawMessage = msg.getRawMessageBytes();
+                    if (msg.getParseError() != null) {
+                        msgErrorDetail = finalErrorDetail + " | Parse error: " + msg.getParseError();
+                    }
+                    return new DlqEntry(rawMessage, msgErrorDetail);
                 } catch (Exception e) {
                     log.warn("Failed to serialize message for DLQ", e);
-                    return new DlqEntry("Serialization failed", errorDetail + ": " + e.getMessage());
+                    return new DlqEntry("Serialization failed".getBytes(StandardCharsets.UTF_8), finalErrorDetail + ": " + e.getMessage());
                 }
             }).collect(Collectors.toList());
 
+            dlqRepository.saveAll(dlqEntries);
+            log.debug("Saved {} messages to DLQ (best effort): {}", dlqEntries.size(), errorDetail);
             List<DlqEntry> savedDlqEntries = dlqRepository.saveAll(dlqEntries);
 
             // Record lifecycle failure for each trade
@@ -342,20 +335,10 @@ public class BatchingIngestService {
 
             log.debug("Saved {} messages to DLQ: {}", dlqEntries.size(), errorDetail);
         } catch (Exception e) {
-            log.error("Failed to save batch to DLQ", e);
-            // Log the messages as last resort
-            messages.forEach(msg -> log.error("LOST MESSAGE (DLQ save failed): {}", msg.getTrade()));
+            log.warn("Failed to save batch to DLQ (best effort, non-critical): {}", e.getMessage());
         }
     }
 
-    /**
-     * Commit the stream offset to RabbitMQ Streams.
-     * This tells the stream that we've successfully processed up to this offset.
-     *
-     * CRITICAL: This must only be called AFTER successful DB persistence.
-     *
-     * @param offset The stream offset to commit
-     */
     private void commitStreamOffset(long offset) {
         if (streamConsumer == null) {
             log.warn("Stream consumer not set, cannot commit offset {}", offset);
@@ -367,8 +350,6 @@ public class BatchingIngestService {
             log.trace("Committed stream offset: {}", offset);
         } catch (Exception e) {
             log.error("Failed to commit stream offset {}", offset, e);
-            // Note: If offset commit fails, stream will replay these messages
-            // DB idempotency will handle duplicates
         }
     }
 }

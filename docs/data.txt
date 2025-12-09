@@ -1,0 +1,48 @@
+package com.dtcc.simulation.service;
+
+import org.springframework.stereotype.Service;
+
+import com.dtcc.simulation.proto.TradeEvent;
+import com.rabbitmq.stream.Environment;
+
+import jakarta.annotation.PostConstruct;
+
+@Service
+public class StreamConsumerService {
+
+    @PostConstruct
+    public void startConsumer() {
+        try {
+            Environment env = Environment.builder()
+                    .host("rabbitmq")      // works inside docker
+                    .port(5552)
+                    .username("guest")
+                    .password("guest")
+                    .build();
+
+            env.consumerBuilder()
+                    .stream("trade-stream")
+                    .name("debug-consumer")
+                    .messageHandler((ctx, message) -> {
+
+                        try {
+                            byte[] body = message.getBodyAsBinary();
+                            TradeEvent evt = TradeEvent.parseFrom(body);
+
+                            System.out.println("\n==== NEW TRADE EVENT ====");
+                            System.out.println(evt);
+                            System.out.println("=========================\n");
+
+                        } catch (Exception e) {
+                            System.err.println("Failed to decode protobuf: " + e.getMessage());
+                        }
+                    })
+                    .build();
+
+            System.out.println("Stream consumer started. Listening on trade-stream...");
+        }
+        catch (Exception e) {
+            System.err.println("Failed to start consumer: " + e.getMessage());
+        }
+    }
+}

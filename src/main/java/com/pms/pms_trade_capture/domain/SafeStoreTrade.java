@@ -1,5 +1,11 @@
 package com.pms.pms_trade_capture.domain;
 
+import java.time.Instant;
+import java.time.LocalDateTime;
+import java.util.UUID;
+
+import org.hibernate.annotations.UuidGenerator;
+
 import jakarta.persistence.Column;
 import jakarta.persistence.Entity;
 import jakarta.persistence.Id;
@@ -7,21 +13,7 @@ import jakarta.persistence.Table;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
-import org.hibernate.annotations.UuidGenerator;
 
-import java.time.Instant;
-import java.time.LocalDateTime;
-import java.util.UUID;
-
-/**
- * Immutable audit record of trade events ingested from RabbitMQ Streams.
- *
- * This table serves as the "safe store" - a permanent, append-only record
- * of all trade events received by the system. It enables:
- * - Audit trail and compliance requirements
- * - Data recovery and replay scenarios
- * - Historical analysis and reporting
- */
 @Entity
 @Table(name = "safe_store_trade")
 @Data
@@ -35,35 +27,48 @@ public class SafeStoreTrade {
     @Column(name = "received_at", nullable = false)
     private Instant receivedAt = Instant.now();
 
-    @Column(name = "portfolio_id", nullable = false)
+    @Column(name = "stream_offset", nullable = false)
+    private Long streamOffset;
+    
+    @Column(name = "portfolio_id")
     private UUID portfolioId;
 
-    @Column(name = "trade_id", nullable = false, unique = true)
+    @Column(name = "trade_id", unique = true)
     private UUID tradeId;
 
-    @Column(nullable = false)
+    @Column
     private String symbol;
 
-    @Column(nullable = false)
+    @Column
     private String side;
 
-    @Column(name = "price_per_stock", nullable = false)
-    private double pricePerStock;
+    @Column(name = "price_per_stock")
+    private Double pricePerStock;
 
-    @Column(nullable = false)
-    private long quantity;
+    @Column
+    private Long quantity;
 
-    @Column(name = "event_timestamp", nullable = false)
+    @Column(name = "event_timestamp")
     private LocalDateTime eventTimestamp;
 
-    @Column(name = "timestamp", nullable = false)
+    @Column(name = "timestamp")
     private LocalDateTime timestamp;
+    
+    @Column(name = "raw_message_bytes", columnDefinition = "bytea")
+    private byte[] rawMessageBytes;
 
-    /**
-     * Constructor for creating new trade records (auto-generates ID)
-     */
-    public SafeStoreTrade(UUID portfolioId, UUID tradeId, String symbol, String side,
-                          double pricePerStock, long quantity, LocalDateTime eventTimestamp) {
+    @Column(name = "parse_error", length = 1000)
+    private String parseError;
+    
+    @Column(name = "is_duplicate")
+    private boolean isDuplicate;
+
+    @Column(name = "is_rate_limit_exceeded")
+    private boolean isRateLimitExceeded;
+
+    public SafeStoreTrade(UUID portfolioId, UUID tradeId, String symbol, String side, 
+                          double pricePerStock, long quantity, LocalDateTime eventTimestamp, 
+                          Long streamOffset, boolean isDuplicate, boolean isRateLimitExceeded) {
         this.portfolioId = portfolioId;
         this.tradeId = tradeId;
         this.symbol = symbol;
@@ -72,5 +77,17 @@ public class SafeStoreTrade {
         this.quantity = quantity;
         this.eventTimestamp = eventTimestamp;
         this.timestamp = eventTimestamp;
+        this.streamOffset = streamOffset;
+        this.isDuplicate = isDuplicate;
+        this.isRateLimitExceeded = isRateLimitExceeded;
+    }
+
+    public SafeStoreTrade(byte[] rawMessageBytes, Long streamOffset, String parseError, 
+                          boolean isDuplicate, boolean isRateLimitExceeded) {
+        this.rawMessageBytes = rawMessageBytes;
+        this.streamOffset = streamOffset;
+        this.parseError = parseError;
+        this.isDuplicate = isDuplicate;
+        this.isRateLimitExceeded = isRateLimitExceeded;
     }
 }

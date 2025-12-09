@@ -29,24 +29,24 @@ public class KafkaConfig {
     public ProducerFactory<String, TradeEventProto> producerFactory() {
         Map<String, Object> props = new HashMap<>();
 
-        // Kafka broker configuration
+        // kafka broker configuration
         props.put(ProducerConfig.BOOTSTRAP_SERVERS_CONFIG, bootstrapServers);
         props.put(ProducerConfig.KEY_SERIALIZER_CLASS_CONFIG, StringSerializer.class);
         props.put(ProducerConfig.VALUE_SERIALIZER_CLASS_CONFIG, KafkaProtobufSerializer.class);
 
-        // Schema Registry configuration
+        // schema Registry configuration
         props.put(KafkaProtobufSerializerConfig.SCHEMA_REGISTRY_URL_CONFIG, schemaRegistryUrl);
 
-        // Reliability and ordering configuration
+        // reliability and ordering configuration
         props.put(ProducerConfig.ACKS_CONFIG, "all");
         props.put(ProducerConfig.ENABLE_IDEMPOTENCE_CONFIG, true);
         props.put(ProducerConfig.MAX_IN_FLIGHT_REQUESTS_PER_CONNECTION, 1);
         props.put(ProducerConfig.RETRIES_CONFIG, Integer.MAX_VALUE);
 
-        // Performance tuning
-        props.put(ProducerConfig.LINGER_MS_CONFIG, 10);
-        props.put(ProducerConfig.BATCH_SIZE_CONFIG, 32768);
-        props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "snappy");
+        // performance tuning
+        props.put(ProducerConfig.LINGER_MS_CONFIG, 10); // 10 milliseconds
+        props.put(ProducerConfig.BATCH_SIZE_CONFIG, 32768); // 32 KB
+        props.put(ProducerConfig.COMPRESSION_TYPE_CONFIG, "gzip"); // compression
 
         return new DefaultKafkaProducerFactory<>(props);
     }

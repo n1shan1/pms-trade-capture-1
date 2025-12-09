@@ -9,4 +9,5 @@ import com.pms.pms_trade_capture.domain.DlqEntry;
 
 @Repository
 public interface DlqRepository extends JpaRepository<DlqEntry, UUID> {
+    boolean existsByRawMessageHash(String rawMessageHash);
 }
