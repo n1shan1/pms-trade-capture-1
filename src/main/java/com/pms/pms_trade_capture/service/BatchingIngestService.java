@@ -232,15 +232,19 @@ public class BatchingIngestService {
                 }
             }
 
+            // Map all messages to SafeStoreTrade (both valid and invalid)
             List<SafeStoreTrade> allSafeTrades = messages.stream()
                     .map(TradeEventMapper::pendingMessageToSafeStoreTrade)
                     .collect(Collectors.toList());
 
-            safeStoreRepository.saveAll(allSafeTrades);
+            // Save all trades to Safe Store
+            List<SafeStoreTrade> savedTrades = safeStoreRepository.saveAll(allSafeTrades);
 
             log.debug("Persisted {} total messages to Safe Store ({} valid, {} invalid)",
-                    allSafeTrades.size(), validMessages.size(), invalidMessages.size());
+                    savedTrades.size(), validMessages.size(), invalidMessages.size());
 
+            // Create outbox events only for valid messages
+            List<OutboxEvent> savedOutboxEvents = new ArrayList<>();
             if (!validMessages.isEmpty()) {
                 List<OutboxEvent> outboxEvents = validMessages.stream()
                         .map(msg -> {
@@ -256,29 +260,32 @@ public class BatchingIngestService {
                         })
                         .collect(Collectors.toList());
 
-                outboxRepository.saveAll(outboxEvents);
+                savedOutboxEvents = outboxRepository.saveAll(outboxEvents);
                 log.info("Created {} outbox events for Kafka publishing: {}",
-                        outboxEvents.size(),
-                        outboxEvents.stream()
+                        savedOutboxEvents.size(),
+                        savedOutboxEvents.stream()
                                 .map(e -> String.format("portfolio=%s, trade=%s", e.getPortfolioId(), e.getTradeId()))
                                 .limit(3)
                                 .collect(Collectors.joining("; ")) +
-                        (outboxEvents.size() > 3 ? "... (" + (outboxEvents.size() - 3) + " more)" : ""));
+                        (savedOutboxEvents.size() > 3 ? "... (" + (savedOutboxEvents.size() - 3) + " more)" : ""));
             }
 
-            List<SafeStoreTrade> savedTrades = safeStoreRepository.saveAll(safeTrades);
-            List<OutboxEvent> savedOutboxEvents = outboxRepository.saveAll(outboxEvents);
-
-            // Record lifecycle success for each trade
-            for (int i = 0; i < trades.size(); i++) {
-                try {
-                    crossCuttingService.recordIngestionSuccess(
-                        TradeEventMapper.protoToDto(trades.get(i)),
-                        savedTrades.get(i),
-                        savedOutboxEvents.get(i)
-                    );
-                } catch (Exception e) {
-                    log.warn("Failed to send lifecycle success event for trade {}", trades.get(i).getTradeId(), e);
+            // Record lifecycle success for valid messages
+            int outboxIndex = 0;
+            for (int i = 0; i < messages.size(); i++) {
+                PendingStreamMessage msg = messages.get(i);
+                if (msg.isValid() && outboxIndex < savedOutboxEvents.size()) {
+                    try {
+                        crossCuttingService.recordIngestionSuccess(
+                            TradeEventMapper.protoToDto(msg.getTrade()),
+                            savedTrades.get(i),
+                            savedOutboxEvents.get(outboxIndex)
+                        );
+                        outboxIndex++;
+                    } catch (Exception e) {
+                        log.warn("Failed to send lifecycle success event for trade {}", 
+                            msg.getTrade().getTradeId(), e);
+                    }
                 }
             }
 
@@ -315,9 +322,9 @@ public class BatchingIngestService {
                 }
             }).collect(Collectors.toList());
 
-            dlqRepository.saveAll(dlqEntries);
-            log.debug("Saved {} messages to DLQ (best effort): {}", dlqEntries.size(), errorDetail);
+            // Save to DLQ
             List<DlqEntry> savedDlqEntries = dlqRepository.saveAll(dlqEntries);
+            log.debug("Saved {} messages to DLQ", savedDlqEntries.size());
 
             // Record lifecycle failure for each trade
             for (int i = 0; i < messages.size(); i++) {
