@@ -6,12 +6,9 @@ import java.time.Instant;
 import java.util.HexFormat;
 import java.util.UUID;
 
+import jakarta.persistence.*;
 import org.hibernate.annotations.UuidGenerator;
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.Id;
-import jakarta.persistence.Table;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
@@ -21,7 +18,7 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 public class DlqEntry {
     @Id
-    @UuidGenerator
+    @GeneratedValue(strategy = GenerationType.SEQUENCE)
     private UUID id;
 
     @Column(name = "failed_at", nullable = false)

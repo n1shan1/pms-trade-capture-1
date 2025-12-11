@@ -15,16 +15,11 @@ public class PendingStreamMessage {
 
     private final String parseError;
 
-    private final boolean isDuplicate;
-    private final boolean isRateLimitExceeded;
-
     public PendingStreamMessage(TradeEventProto trade, byte[] rawMessageBytes, long offset) {
         this.trade = trade;
         this.rawMessageBytes = rawMessageBytes;
         this.offset = offset;
         this.parseError = null;
-        this.isDuplicate = false;
-        this.isRateLimitExceeded = false;
     }
 
     public PendingStreamMessage(byte[] rawMessageBytes, long offset, String parseError) {
@@ -32,28 +27,6 @@ public class PendingStreamMessage {
         this.rawMessageBytes = rawMessageBytes;
         this.offset = offset;
         this.parseError = parseError;
-        this.isDuplicate = false;
-        this.isRateLimitExceeded = false;
-    }
-
-    public PendingStreamMessage(TradeEventProto trade, byte[] rawMessageBytes, long offset, 
-                                 boolean isDuplicate, boolean isRateLimitExceeded) {
-        this.trade = trade;
-        this.rawMessageBytes = rawMessageBytes;
-        this.offset = offset;
-        this.parseError = null;
-        this.isDuplicate = isDuplicate;
-        this.isRateLimitExceeded = isRateLimitExceeded;
-    }
-
-    public PendingStreamMessage(byte[] rawMessageBytes, long offset, String parseError,
-                                 boolean isDuplicate, boolean isRateLimitExceeded) {
-        this.trade = null;
-        this.rawMessageBytes = rawMessageBytes;
-        this.offset = offset;
-        this.parseError = parseError;
-        this.isDuplicate = isDuplicate;
-        this.isRateLimitExceeded = isRateLimitExceeded;
     }
 
     public boolean isValid() {

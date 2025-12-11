@@ -30,18 +30,12 @@ public class TradeEventMapper {
                     proto.getSide(),
                     proto.getPricePerStock(),
                     proto.getQuantity(),
-                    LocalDateTime.ofInstant(timestamp, ZoneOffset.UTC),
-                    msg.getOffset(),
-                    msg.isDuplicate(),
-                    msg.isRateLimitExceeded()
+                    LocalDateTime.ofInstant(timestamp, ZoneOffset.UTC)
             );
         } else {
             return new SafeStoreTrade(
                     msg.getRawMessageBytes(),
-                    msg.getOffset(),
-                    msg.getParseError(),
-                    msg.isDuplicate(),
-                    msg.isRateLimitExceeded()
+                    msg.getParseError()
             );
         }
     }
@@ -54,10 +48,7 @@ public class TradeEventMapper {
                 dto.side,
                 dto.pricePerStock,
                 dto.quantity,
-                LocalDateTime.ofInstant(dto.timestamp, ZoneOffset.UTC),
-                null, // No stream offset available
-                false, // Not a duplicate
-                false  // Not rate limited
+                LocalDateTime.ofInstant(dto.timestamp, ZoneOffset.UTC)
         );
     }
 
@@ -81,10 +72,7 @@ public class TradeEventMapper {
                 proto.getSide(),
                 proto.getPricePerStock(),
                 proto.getQuantity(),
-                LocalDateTime.ofInstant(timestamp, ZoneOffset.UTC),
-                null, // No stream offset available
-                false, // Not a duplicate
-                false  // Not rate limited
+                LocalDateTime.ofInstant(timestamp, ZoneOffset.UTC)
         );
     }
 

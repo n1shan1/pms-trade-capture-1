@@ -1,6 +1,7 @@
 package com.pms.pms_trade_capture.outbox;
 
 import java.util.List;
+import java.util.concurrent.ExecutionException;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -8,6 +9,7 @@ import org.springframework.beans.factory.annotation.Value;
 import org.springframework.kafka.core.KafkaTemplate;
 import org.springframework.stereotype.Component;
 
+import com.google.protobuf.InvalidProtocolBufferException;
 import com.pms.pms_trade_capture.domain.OutboxEvent;
 import com.pms.pms_trade_capture.proto.TradeEventProto;
 import com.pms.pms_trade_capture.repository.OutboxRepository;
@@ -21,6 +23,7 @@ public class OutboxDispatcher {
     private static final Logger log = LoggerFactory.getLogger(OutboxDispatcher.class);
 
     private final OutboxRepository outboxRepo;
+    
     private final KafkaTemplate<String, TradeEventProto> kafkaTemplate;
 
     @Value("${app.kafka.trade-topic}")
@@ -114,7 +117,7 @@ public class OutboxDispatcher {
                     proto.getQuantity(),
                     proto.getPricePerStock());
 
-        } catch (Exception e) {
+        } catch (InvalidProtocolBufferException | InterruptedException | ExecutionException e) {
             log.error("❌ Failed to publish trade to Kafka: id={}, portfolio={}, trade={}, topic={}, error={}",
                     event.getId(),
                     event.getPortfolioId(),

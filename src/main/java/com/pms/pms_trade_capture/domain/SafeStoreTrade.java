@@ -4,12 +4,9 @@ import java.time.Instant;
 import java.time.LocalDateTime;
 import java.util.UUID;
 
+import jakarta.persistence.*;
 import org.hibernate.annotations.UuidGenerator;
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.Id;
-import jakarta.persistence.Table;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
@@ -21,14 +18,11 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class SafeStoreTrade {
     @Id
-    @UuidGenerator
+    @GeneratedValue(strategy = GenerationType.SEQUENCE)
     private UUID id;
 
     @Column(name = "received_at", nullable = false)
     private Instant receivedAt = Instant.now();
-
-    @Column(name = "stream_offset", nullable = false)
-    private Long streamOffset;
     
     @Column(name = "portfolio_id")
     private UUID portfolioId;
@@ -59,16 +53,9 @@ public class SafeStoreTrade {
 
     @Column(name = "parse_error", length = 1000)
     private String parseError;
-    
-    @Column(name = "is_duplicate")
-    private boolean isDuplicate;
-
-    @Column(name = "is_rate_limit_exceeded")
-    private boolean isRateLimitExceeded;
 
     public SafeStoreTrade(UUID portfolioId, UUID tradeId, String symbol, String side, 
-                          double pricePerStock, long quantity, LocalDateTime eventTimestamp, 
-                          Long streamOffset, boolean isDuplicate, boolean isRateLimitExceeded) {
+                          double pricePerStock, long quantity, LocalDateTime eventTimestamp) {
         this.portfolioId = portfolioId;
         this.tradeId = tradeId;
         this.symbol = symbol;
@@ -77,17 +64,11 @@ public class SafeStoreTrade {
         this.quantity = quantity;
         this.eventTimestamp = eventTimestamp;
         this.timestamp = eventTimestamp;
-        this.streamOffset = streamOffset;
-        this.isDuplicate = isDuplicate;
-        this.isRateLimitExceeded = isRateLimitExceeded;
     }
 
-    public SafeStoreTrade(byte[] rawMessageBytes, Long streamOffset, String parseError, 
-                          boolean isDuplicate, boolean isRateLimitExceeded) {
+    public SafeStoreTrade(byte[] rawMessageBytes, String parseError) {
         this.rawMessageBytes = rawMessageBytes;
-        this.streamOffset = streamOffset;
+
         this.parseError = parseError;
-        this.isDuplicate = isDuplicate;
-        this.isRateLimitExceeded = isRateLimitExceeded;
     }
 }

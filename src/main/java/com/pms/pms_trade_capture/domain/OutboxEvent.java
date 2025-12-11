@@ -3,12 +3,10 @@ package com.pms.pms_trade_capture.domain;
 import java.time.Instant;
 import java.util.UUID;
 
+import jakarta.persistence.*;
+import org.hibernate.annotations.Generated;
 import org.hibernate.annotations.UuidGenerator;
 
-import jakarta.persistence.Column;
-import jakarta.persistence.Entity;
-import jakarta.persistence.Id;
-import jakarta.persistence.Table;
 import lombok.Data;
 import lombok.NoArgsConstructor;
 
@@ -19,7 +17,7 @@ import lombok.NoArgsConstructor;
 @NoArgsConstructor
 public class OutboxEvent {
     @Id
-    @UuidGenerator
+    @GeneratedValue(strategy = GenerationType.SEQUENCE)
     private UUID id;
 
     @Column(name = "created_at", nullable = false)

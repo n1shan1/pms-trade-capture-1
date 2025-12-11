@@ -150,7 +150,7 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    image: pms-trade-capture:latest
+    # image: pms-trade-capture:latest
     container_name: pms-trade-capture
     environment:
 #       DB_HOST: db-instance-pms.cvk4yqey0ex7.us-east-2.rds.amazonaws.com
